@@ -1,0 +1,133 @@
+# nix-lmproxy
+
+把厂商 OpenWrt 25.12 的 `lmygfbapp-openwrt-speed-25.12-7.5.1-1796493872.apk`
+逆向、解包并封装成 Nix/NixOS 可安装的包和模块，同时提供不依赖 LuCI 的无头控制接口。
+
+## 安装包内容
+
+该文件不是 Android APK，而是 OpenWrt 25.12 的 APK v3 包：
+
+- 外层是 `ADBd` 魔数加 raw deflate，解压后是以 `ADB.` 开头的 ADB 数据库和文件块。
+- 包名 `apex-ua-net-lmcl-82bf42b23026`，版本 `7.5.1-r1796494606`，架构 `x86_64`。
+- 核心文件：
+  - `usr/bin/apex_ua_net_lmcl_82bf42b23026`：64,989,474 字节静态 Go 二进制（Go 1.25.2），
+    运行参数 `-apex-openwrt -d /tmp/apex-ua-net-lmcl-82bf42b23026`。
+  - `usr/share/apex-ua-net-lmcl-82bf42b23026/geodata/`：固定大小与 SHA-256 的
+    `geoip.metadb`、`GeoSite.dat`、`ASN.mmdb`，启动时校验并在运行目录创建只读符号链接。
+  - `usr/share/apex-ua-net-lmcl-82bf42b23026/brand.json`：品牌信息。
+  - `etc/init.d/apex_ua_net_lmcl_82bf42b23026`：透明代理 nftables/ip rule 脚本。
+  - `etc/config/...`、`usr/lib/lua/luci/...`、`www/luci-static/...`：OpenWrt UCI/LuCI 界面；
+    NixOS 下不使用 LuCI，由无头 CLI 替代。
+
+哈希与文件名记录在 `vendor/lmproxy-manifest.env`，原始 APK 放在 `vendor/` 下。
+`scripts/stage-vendor.sh --apk <file>` 会校验 SHA-256 并把它放到 flake 期望的位置。
+纯 flake 求值要求该文件在 flake 源内（本地 git 仓库需要被 git 追踪）。
+
+## 运行时逆向结论
+
+二进制硬编码且 NixOS 必须满足：
+
+1. `/tmp/apex-ua-net-lmcl-82bf42b23026` 必须是 tmpfs 上的 root 0700 目录，
+   control socket 为 `/tmp/apex-ua-net-lmcl-82bf42b23026/control.sock`（root only）。
+2. `/usr/share/apex-ua-net-lmcl-82bf42b23026/geodata/` 必须存在且内容与包内一致。
+3. `ProtectProcess` 设置 `RLIMIT_CORE=0` 与 `PR_SET_DUMPABLE=0`；`CheckMemoryPolicy`
+   拒绝磁盘 swap 和带 `backing_dev` 回写的 zram；`CheckRuntimeDirectory` 检查 tmpfs。
+4. 防火墙通过硬编码的 `/etc/init.d/apex_ua_net_lmcl_82bf42b23026 firewall|clear_firewall`
+   调用：使用 `uci` 读取 LAN 设备和端口，`command -v fw4` 探测能力，写入
+   `table inet apex_apex_ua_net_lmcl_82bf42b23026`、`fwmark 0xf2988a`、
+   `table 15898762`、`pref 19762`。所有权锁目录为 `/tmp/apex-transparent-owner`。
+5. 加密 OSS 地址缓存写入 `/etc/apex_ua_net_lmcl_82bf42b23026/oss-addresses.v1`。
+6. 控制接口为 HTTP/1.0 over Unix socket，POST `/<action>` JSON；动作包括
+   `state`、`branding`、`diagnostics`、`login`、`logout`、`start`、`stop`、`refresh`、
+   `account`、`mode`、`settings`、`select`、`delay`、`diagnose`、`ipv6`、`sync_clock`。
+   异步动作返回 `{"ok":true,"pending":true,"job":N}`，用 `state {"job":N}` 轮询。
+7. 登录凭据和订阅只在内存；daemon 重启后必须重新登录。`sync_clock` 会执行
+   `date -u -s @<epoch>` 并尝试重启 `/etc/init.d/sysntpd`，因此服务不能用
+   `ProtectClock=true` 阻止校时。
+
+## 包
+
+`package.nix` 是标准 `callPackage` 形式，默认使用 `vendor/` 下的 APK，安装：
+
+- `bin/lmproxy-ctl`：无头控制 CLI（依赖已包装进 PATH）。
+- `libexec/lmproxy/apex_ua_net_lmcl_82bf42b23026`：厂商二进制。
+- `etc/init.d/apex_ua_net_lmcl_82bf42b23026`：厂商防火墙脚本。
+- `share/apex-ua-net-lmcl-82bf42b23026/{brand.json,geodata}`。
+- `share/doc/...`：厂商文档与许可证。
+
+```bash
+nix build .#lmproxy
+```
+
+或在 NixOS overlay 中使用 `lmproxy`。
+
+## NixOS 模块
+
+```nix
+{
+  imports = [ inputs.nix-lmproxy.nixosModules.default ];
+
+  services.lmproxy = {
+    enable = true;
+    lanInterface = "lan0";          # 交给厂商 uci shim 的 network.lan.device
+    transparentProxy = true;
+    dnsHijack = false;
+    # 可选：自动重登并在 daemon 重启/机器重启后恢复代理
+    accountFile = "/run/secrets/lmproxy-account.json";
+    # 可选：恢复某个分组的节点选择
+    preferredGroup = "故障转移";
+    selectorGroup = "🚀 节点选择";
+  };
+}
+```
+
+`accountFile` 是 JSON 文件，内容形如 `{"email":"...","password":"..."}`，权限建议 0600。
+它只由 `lmproxy-session` 单元读取并通过 `curl --data-binary @file` 发送，不进入进程参数或
+Nix store。
+
+模块负责：
+
+- `boot.tmp.useTmpfs = true`、`nft_tproxy`/`nft_nat` 内核模块；
+- `/etc/rc.common`、`/etc/init.d/<svc>` 及 PATH 中的 `uci`/`fw4` OpenWrt shim；
+- `/usr/share/apex-ua-net-lmcl-82bf42b23026` 符号链接和 `/etc/apex_ua_net_lmcl_82bf42b23026` 目录；
+- `lmproxy.service`（资源限制、崩溃重启、停止/崩溃时强制清理防火墙规则）；
+- `lmproxy-health.timer`（30 秒探活，失败先 fail-open 清规则再重启）；
+- 设置 `accountFile` 时提供 `lmproxy-session.timer`（登录丢失后自动重登并启动代理）；
+- 在 `nftables.service` 启动/重载后恢复被 NixOS 清掉的厂商表。
+
+如果使用仓库里的 flake 模块，默认 `vendorPackage` 指向 `vendor/` 中已校验的 APK；也可以
+在 host 配置中覆盖 `services.lmproxy.package` 为预构建包，或覆盖 `vendorPackage`。
+
+## 无头操作
+
+服务启动后，以 root 使用 `lmproxy-ctl`：
+
+```bash
+sudo lmproxy-ctl state
+sudo lmproxy-ctl branding
+sudo lmproxy-ctl login /run/secrets/lmproxy-account.json
+sudo lmproxy-ctl start
+sudo lmproxy-ctl account
+sudo lmproxy-ctl refresh
+sudo lmproxy-ctl mode global
+sudo lmproxy-ctl select <node-id>
+sudo lmproxy-ctl delay <node-id>
+sudo lmproxy-ctl diagnose <node-id>
+sudo lmproxy-ctl diagnostics
+sudo lmproxy-ctl settings '{"allow_lan":true,"transparent":true}'
+sudo lmproxy-ctl ipv6 off
+sudo lmproxy-ctl sync_clock
+sudo lmproxy-ctl stop
+sudo lmproxy-ctl logout
+```
+
+`login` 只接受文件或 stdin（`-`），密码不会出现在命令行参数中。长操作会自动轮询 job 并打印
+最终 JSON；`raw <action> [json]` 和 `job <id>` 用于调试或未封装动作。
+
+## 注意
+
+- 需要无磁盘 swap（普通不带回写的 zram 可用）；否则启动直接报内存安全策略错误。
+- 厂商只支持 IPv4 fw4/nftables 透明代理；IPv6 透明代理、fw3/iptables 路径不实现，
+  旧环境可关闭 `transparentProxy` 使用显式 mixed 端口。
+- 二进制为预构建 x86_64 静态 Go 程序，包不重新编译它；升级时替换 `vendor/` 中的 APK
+  并更新 `vendor/lmproxy-manifest.env`。
