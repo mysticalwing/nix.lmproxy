@@ -89,9 +89,8 @@ nix build .#lmproxy
 
   services.lmproxy = {
     enable = true;
-    lanInterface = "lan0";          # 交给厂商 uci shim 的 network.lan.device
-    transparentProxy = true;
-    dnsHijack = false;
+    # 可选：默认只监听回环；设为 true 才监听所有接口
+    allowLan = false;
     # 可选：自动重登并在 daemon 重启/机器重启后恢复代理
     accountFile = "/run/secrets/lmproxy-account.json";
     # 可选：恢复某个分组的节点选择
@@ -101,19 +100,26 @@ nix build .#lmproxy
 }
 ```
 
+模块只暴露厂商的 HTTP/SOCKS mixed 端口（默认 `127.0.0.1:53660`），不写任何
+nftables/ip rule，也不启用透明代理或 DNS 劫持。上游分流交给本机规则代理（例如
+mihomo）：mihomo 的 SOCKS5/HTTP 出站指向 `127.0.0.1:53660` 即可。
+
 `accountFile` 是 JSON 文件，内容形如 `{"email":"...","password":"..."}`，权限建议 0600。
 它只由 `lmproxy-session` 单元读取并通过 `curl --data-binary @file` 发送，不进入进程参数或
 Nix store。
 
 模块负责：
 
-- `boot.tmp.useTmpfs = true`、`nft_tproxy`/`nft_nat` 内核模块；
-- `/etc/rc.common`、`/etc/init.d/<svc>` 及 PATH 中的 `uci`/`fw4` OpenWrt shim；
+- `boot.tmp.useTmpfs = true`；
+- `/etc/rc.common`、`/etc/init.d/<svc>` 及 PATH 中的 `uci`/`fw4` OpenWrt shim
+  （透明代理和 DNS 劫持恒为关闭，厂商防火墙钩子为空操作）；
 - `/usr/share/apex-ua-net-lmcl-82bf42b23026` 符号链接和 `/etc/apex_ua_net_lmcl_82bf42b23026` 目录；
-- `lmproxy.service`（资源限制、崩溃重启、停止/崩溃时强制清理防火墙规则）；
-- `lmproxy-health.timer`（30 秒探活，失败先 fail-open 清规则再重启）；
-- 设置 `accountFile` 时提供 `lmproxy-session.timer`（登录丢失后自动重登并启动代理）；
-- 在 `nftables.service` 启动/重载后恢复被 NixOS 清掉的厂商表。
+- `lmproxy.service`（资源限制、崩溃重启）；
+- `lmproxy-health.timer`（30 秒探活，无响应时重启）；
+- 设置 `accountFile` 时提供 `lmproxy-session.timer`（登录丢失后自动重登并启动代理）。
+
+如果要让 LAN 设备直接使用 `mixedPort`，设置 `allowLan = true` 并在 NixOS 防火墙中显式
+放行该端口；只给本机 mihomo 用则保持默认回环监听即可。
 
 如果使用仓库里的 flake 模块，默认 `vendorPackage` 指向 `vendor/` 中已校验的 APK；也可以
 在 host 配置中覆盖 `services.lmproxy.package` 为预构建包，或覆盖 `vendorPackage`。
@@ -134,7 +140,7 @@ sudo lmproxy-ctl select <node-id>
 sudo lmproxy-ctl delay <node-id>
 sudo lmproxy-ctl diagnose <node-id>
 sudo lmproxy-ctl diagnostics
-sudo lmproxy-ctl settings '{"allow_lan":true,"transparent":true}'
+sudo lmproxy-ctl settings '{"allow_lan":false}'
 sudo lmproxy-ctl ipv6 off
 sudo lmproxy-ctl sync_clock
 sudo lmproxy-ctl stop
@@ -147,8 +153,8 @@ sudo lmproxy-ctl logout
 ## 注意
 
 - 需要无磁盘 swap（普通不带回写的 zram 可用）；否则启动直接报内存安全策略错误。
-- 厂商只支持 IPv4 fw4/nftables 透明代理；IPv6 透明代理、fw3/iptables 路径不实现，
-  旧环境可关闭 `transparentProxy` 使用显式 mixed 端口。
+- 模块恒为显式 mixed 端口模式：厂商的 IPv4 fw4/nftables 透明代理和 DNS 劫持脚本仍安装，
+  但通过 UCI shim 强制关闭，不会写防火墙规则。
 - 二进制为预构建 x86_64 静态 Go 程序，包不重新编译它；升级时运行
   `scripts/stage-vendor.sh --apk <新 APK> --update`，脚本会自动解析元数据并更新
   `vendor/lmproxy-manifest.env` 中的文件名、SHA-256、包名和版本号。

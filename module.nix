@@ -1,4 +1,4 @@
-# NixOS module for the LM / Apex secure router client.
+# NixOS module for the LM / Apex secure router client in mixed-port-only mode.
 #
 # The vendor binary is static Go and does not use procd/UCI/LuCI. Its only
 # OpenWrt dependencies are hard-coded paths:
@@ -6,9 +6,10 @@
 #   /usr/share/<pkg>/geodata               -- pinned public geodata
 #   /tmp/<pkg>/control.sock                -- root-only headless control socket
 #   /etc/apex_<svc>/oss-addresses.v1       -- sealed OSS address cache
-# This module provides the OpenWrt shims (rc.common, uci, fw4), installs those
-# paths, runs the daemon under systemd, and keeps the vendor nftables table
-# alive across NixOS nftables reloads.
+# This module provides the OpenWrt shims, installs those paths, runs the daemon
+# under systemd, and exposes only its HTTP/SOCKS mixed proxy port. Transparent
+# proxying and DNS hijacking are always disabled; use a rule-based router proxy
+# (for example mihomo) in front of the mixed port.
 #
 # Three measured runtime requirements:
 #   1. /tmp must be tmpfs and the runtime directory root-owned 0700.
@@ -24,11 +25,6 @@ let
   svc = "apex_ua_net_lmcl_82bf42b23026";
   pkg = "apex-ua-net-lmcl-82bf42b23026";
   runDir = pkg;
-
-  # Firewall ownership and tproxy constants from the vendor init script.
-  tproxyMark = "0xf2988a";
-  tproxyTable = "15898762";
-  tproxyRulePref = "19762";
 in
 {
   options.services.lmproxy = {
@@ -52,25 +48,14 @@ in
       '';
     };
 
-    lanInterface = lib.mkOption {
-      type = lib.types.str;
-      default = "lan0";
-      description = ''
-        LAN device name reported to the vendor OpenWrt uci shim
-        (network.lan.device). Used by transparent proxy and DNS hijack rules.
-      '';
-    };
-
-    transparentProxy = lib.mkOption {
-      type = lib.types.bool;
-      default = true;
-      description = "LAN IPv4 transparent proxy (tproxy).";
-    };
-
-    dnsHijack = lib.mkOption {
+    allowLan = lib.mkOption {
       type = lib.types.bool;
       default = false;
-      description = "Hijack LAN port 53 to the vendor DNS port.";
+      description = ''
+        Listen on all interfaces instead of loopback only. Leave false when a
+        local rule-based proxy consumes the mixed port. If enabled for LAN
+        clients, open mixedPort in the NixOS firewall explicitly.
+      '';
     };
 
     dnsMode = lib.mkOption {
@@ -80,24 +65,6 @@ in
       ];
       default = "fake-ip";
       description = "Initial DNS mode exposed through the uci shim.";
-    };
-
-    allowLan = lib.mkOption {
-      type = lib.types.bool;
-      default = true;
-      description = "Initial allow_lan value exposed through the uci shim.";
-    };
-
-    tproxyPort = lib.mkOption {
-      type = lib.types.port;
-      default = 53662;
-      description = "Vendor transparent proxy port.";
-    };
-
-    dnsPort = lib.mkOption {
-      type = lib.types.port;
-      default = 53663;
-      description = "Vendor DNS port.";
     };
 
     mixedPort = lib.mkOption {
@@ -110,12 +77,6 @@ in
       type = lib.types.port;
       default = 53664;
       description = "Vendor controller API port.";
-    };
-
-    redirPort = lib.mkOption {
-      type = lib.types.port;
-      default = 53661;
-      description = "Vendor redirect port (kept for the uci shim).";
     };
 
     preferredGroup = lib.mkOption {
@@ -175,8 +136,6 @@ in
           else
             throw "services.lmproxy.enable requires services.lmproxy.package or services.lmproxy.vendorPackage";
 
-        firewallActive = cfg.transparentProxy || cfg.dnsHijack;
-
         preferredAssign =
           "want="
           + (if cfg.preferredGroup == null then "" else lib.escapeShellArg cfg.preferredGroup);
@@ -200,29 +159,29 @@ in
           "$action" "$@"
         '';
 
-        # UCI shim for the vendor binary and its init script. Unknown keys fail
-        # so the vendor code keeps its built-in defaults.
+        # UCI shim for the vendor binary and its init script. Transparent proxy
+        # and DNS hijack are always 0, so the vendor firewall hook is a no-op.
+        # Unknown keys fail so the vendor code keeps its built-in defaults.
         uciShim = pkgs.writeShellScript "uci" ''
           if [ "$1" = "-q" ]; then shift; fi
           [ "$1" = "get" ] || exit 1
           case "$2" in
-            network.lan.device) printf '%s\n' ${lib.escapeShellArg cfg.lanInterface} ;;
-            ${svc}.config.transparent_proxy) printf '%s\n' "${if cfg.transparentProxy then "1" else "0"}" ;;
-            ${svc}.config.dns_hijack) printf '%s\n' "${if cfg.dnsHijack then "1" else "0"}" ;;
+            ${svc}.config.transparent_proxy) printf '0\n' ;;
+            ${svc}.config.dns_hijack) printf '0\n' ;;
             ${svc}.config.dns_mode) printf '%s\n' ${lib.escapeShellArg cfg.dnsMode} ;;
             ${svc}.config.allow_lan) printf '%s\n' "${if cfg.allowLan then "1" else "0"}" ;;
-            ${svc}.config.tproxy_port) printf '%s\n' "${toString cfg.tproxyPort}" ;;
-            ${svc}.config.dns_port) printf '%s\n' "${toString cfg.dnsPort}" ;;
             ${svc}.config.mixed_port) printf '%s\n' "${toString cfg.mixedPort}" ;;
             ${svc}.config.api_port) printf '%s\n' "${toString cfg.apiPort}" ;;
-            ${svc}.config.redir_port) printf '%s\n' "${toString cfg.redirPort}" ;;
+            ${svc}.config.tproxy_port) printf '53662\n' ;;
+            ${svc}.config.dns_port) printf '53663\n' ;;
+            ${svc}.config.redir_port) printf '53661\n' ;;
             *) exit 1 ;;
           esac
           exit 0
         '';
 
-        # The vendor script uses `command -v fw4` as a capability probe and
-        # writes nftables rules itself.
+        # Kept for the vendor capability probe; transparent mode is disabled so
+        # no firewall rules are written.
         fw4Shim = pkgs.writeShellScript "fw4" ''
           echo "lmproxy: fw4 shim invoked ($*) - rules are not written here" >&2
           exit 0
@@ -233,38 +192,9 @@ in
           ln -s ${uciShim} "$out/bin/uci"
           ln -s ${fw4Shim} "$out/bin/fw4"
         '';
-
-        # Unconditional cleanup on stop/crash. If the vendor ownership marker
-        # in /tmp is gone (for example after a daemon crash), the vendor's own
-        # clear_firewall silently skips removal; stale tproxy rules with a dead
-        # process would blackhole new LAN connections.
-        netClean = pkgs.writeShellScript "lmproxy-netclean" ''
-          set -eu
-          ${lib.getExe' pkgs.nftables "nft"} delete table inet apex_${svc} 2>/dev/null || true
-          while ${lib.getExe' pkgs.iproute2 "ip"} rule del pref ${tproxyRulePref} fwmark ${tproxyMark} table ${tproxyTable} 2>/dev/null; do :; done
-          ${lib.getExe' pkgs.iproute2 "ip"} route flush table ${tproxyTable} 2>/dev/null || true
-          ${lib.getExe' pkgs.coreutils "rm"} -rf /tmp/apex-transparent-owner
-        '';
-
-        # NixOS nftables reload deletes the vendor table too. Restore it after
-        # nftables start/reload only when the proxy is running.
-        refirewall = pkgs.writeShellScript "lmproxy-refirewall" ''
-          set -eu
-          S=/tmp/${runDir}/control.sock
-          [ -S "$S" ] || exit 0
-          state=$(${lib.getExe pkgs.curl} -s --max-time 5 --unix-socket "$S" -X POST \
-            -H 'Content-Type: application/json' -d '{}' http://localhost/state) || exit 0
-          case "$state" in *'"running":true'*) ;; *) exit 0 ;; esac
-          export PATH=${shims}/bin:${pkgs.nftables}/bin:${pkgs.iproute2}/bin:${pkgs.coreutils}/bin:${pkgs.procps}/bin
-          ${netClean}
-          exec /etc/init.d/${svc} firewall
-        '';
       in
       {
         boot.tmp.useTmpfs = true;
-
-        boot.kernelModules = lib.optional cfg.transparentProxy "nft_tproxy"
-        ++ lib.optional firewallActive "nft_nat";
 
         environment.systemPackages = [ lmproxyPkg ];
 
@@ -282,16 +212,11 @@ in
         systemd.services.lmproxy = {
           description = "LM / Apex secure router client";
           wantedBy = [ "multi-user.target" ];
-          after = [
-            "network.target"
-            "nftables.service"
-          ];
+          after = [ "network.target" ];
           wants = [ "network.target" ];
 
           path = [
             shims
-            pkgs.nftables
-            pkgs.iproute2
             pkgs.coreutils
             pkgs.procps
           ];
@@ -304,15 +229,13 @@ in
             Restart = "always";
             RestartSec = 2;
 
-            ExecStopPost = "${netClean}";
-
             MemoryMax = cfg.memoryMax;
             LimitCORE = 0;
             LimitNOFILE = 65535;
 
-            # Deliberately no PrivateTmp (the control socket and firewall
-            # ownership marker live in /tmp) and no ProtectSystem (the sealed
-            # OSS address cache lives under /etc).
+            # Deliberately no PrivateTmp (the control socket and runtime dir
+            # live in /tmp) and no ProtectSystem (the sealed OSS address cache
+            # lives under /etc).
             ProtectHome = true;
             PrivateDevices = true;
             ProtectKernelLogs = true;
@@ -321,15 +244,10 @@ in
           };
         };
 
-        systemd.services.nftables = lib.mkIf firewallActive {
-          postStart = "${refirewall}";
-          serviceConfig.ExecReload = lib.mkAfter [ "${refirewall}" ];
-        };
-
-        # Process alive but unresponsive is the worst state: tproxy rules stay
-        # while nothing listens. Fail open (remove rules), then restart.
+        # Process alive but unresponsive means the mixed port is dead: restart
+        # the daemon so the session unit can log in and start the proxy again.
         systemd.services.lmproxy-health = {
-          description = "LM / Apex client health probe (fail open and restart)";
+          description = "LM / Apex client health probe (restart when unresponsive)";
           after = [ "lmproxy.service" ];
           serviceConfig = {
             Type = "oneshot";
@@ -349,8 +267,7 @@ in
                  | ${lib.getExe pkgs.jq} -e '.ok == true' >/dev/null 2>&1; then
               exit 0
             fi
-            echo "control socket unresponsive: failing open, then restarting lmproxy" >&2
-            ${netClean}
+            echo "control socket unresponsive: restarting lmproxy" >&2
             ${config.systemd.package}/bin/systemctl restart lmproxy.service
           '';
         };
