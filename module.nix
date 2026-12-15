@@ -19,11 +19,12 @@
 
 let
   cfg = config.services.lmproxy;
+  compat = import ./compat.nix;
 
-  # Hard-coded constants in the vendor binary. The package name uses hyphens
-  # and the service/init script name uses underscores.
-  svc = "apex_ua_net_lmcl_82bf42b23026";
-  pkg = "apex-ua-net-lmcl-82bf42b23026";
+  # Hard-coded constants in the vendor binary, declared in compat.nix. The
+  # package name uses hyphens and the service/init script name uses underscores.
+  svc = compat.service;
+  pkg = compat.package;
   runDir = pkg;
 in
 {
@@ -34,8 +35,8 @@ in
       type = lib.types.nullOr lib.types.package;
       default = null;
       description = ''
-        Prebuilt lmproxy package (for example packages.x86_64-linux.lmproxy).
-        Takes precedence over vendorPackage.
+        Prebuilt lmproxy package. Takes precedence over vendorSource and
+        vendorPackage.
       '';
     };
 
@@ -43,8 +44,31 @@ in
       type = lib.types.nullOr lib.types.package;
       default = null;
       description = ''
-        Raw OpenWrt 25.12 .apk staged in the Nix store. It is unpacked by
-        package.nix when package is null.
+        Concrete vendor OpenWrt APK as a store path or derivation. Its
+        metadata is verified against compat.nix when package is null.
+      '';
+    };
+
+    vendorSource = lib.mkOption {
+      type = lib.types.nullOr (lib.types.submodule {
+        options = {
+          url = lib.mkOption { type = lib.types.str; };
+          hash = lib.mkOption { type = lib.types.str; };
+          version = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+          };
+          apkName = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+          };
+        };
+      });
+      default = null;
+      description = ''
+        Vendor APK fetched at build time by URL + SHA-256, typically from a
+        lock file written by lmproxy-vendor-lock:
+        `vendorSource = import ./lmproxy-vendor.nix;`.
       '';
     };
 
@@ -110,14 +134,50 @@ in
       default = "1G";
       description = "Memory limit for the vendor client cgroup.";
     };
+
+    autoUpdate = {
+      enable = lib.mkEnableOption ''
+        periodic vendor APK lock updates: select the newest compatible
+        apk-v* release, update the lock file and run nixos-rebuild'';
+      flake = lib.mkOption {
+        type = lib.types.str;
+        default = "/etc/nixos";
+        description = "Flake URI/path of the NixOS configuration importing nix-lmproxy.";
+      };
+      hostname = lib.mkOption {
+        type = lib.types.str;
+        default = config.networking.hostname;
+        description = "NixOS configuration name used with --flake <flake>#<hostname>.";
+      };
+      lockFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          Vendor lock file written by lmproxy-vendor-lock and imported as
+          services.lmproxy.vendorSource. Defaults to
+          <flake>/lmproxy-vendor.nix.
+        '';
+      };
+      repo = lib.mkOption {
+        type = lib.types.str;
+        default = "mysticalwing/nix.lmproxy";
+        description = "GitHub OWNER/REPO that hosts apk-v* releases.";
+      };
+      dates = lib.mkOption {
+        type = lib.types.str;
+        default = "daily";
+        description = "systemd OnCalendar schedule for vendor updates.";
+      };
+    };
   };
 
   config = lib.mkMerge [
     {
       assertions = [
         {
-          assertion = !cfg.enable || cfg.package != null || cfg.vendorPackage != null;
-          message = "services.lmproxy.enable requires services.lmproxy.package or services.lmproxy.vendorPackage.";
+          assertion =
+            !cfg.enable || cfg.package != null || cfg.vendorPackage != null || cfg.vendorSource != null;
+          message = "services.lmproxy.enable requires services.lmproxy.package, vendorPackage or vendorSource.";
         }
         {
           assertion = !cfg.enable || cfg.preferredGroup == null || cfg.selectorGroup != "";
@@ -128,13 +188,62 @@ in
 
     (lib.mkIf cfg.enable (
       let
+        vendorApk =
+          if cfg.vendorPackage != null then
+            cfg.vendorPackage
+          else if cfg.vendorSource != null then
+            pkgs.fetchurl {
+              url = cfg.vendorSource.url;
+              sha256 = cfg.vendorSource.hash;
+            }
+          else
+            null;
+
         lmproxyPkg =
           if cfg.package != null then
             cfg.package
-          else if cfg.vendorPackage != null then
-            pkgs.callPackage ./package.nix { src = cfg.vendorPackage; }
+          else if vendorApk != null then
+            pkgs.callPackage ./package.nix { inherit vendorApk; }
           else
-            throw "services.lmproxy.enable requires services.lmproxy.package or services.lmproxy.vendorPackage";
+            throw "services.lmproxy.enable requires services.lmproxy.package, vendorPackage or vendorSource";
+
+        autoUpdateLockFile =
+          if cfg.autoUpdate.lockFile != null then
+            cfg.autoUpdate.lockFile
+          else
+            "${cfg.autoUpdate.flake}/lmproxy-vendor.nix";
+
+        vendorUpdateScript = pkgs.writeShellScript "lmproxy-vendor-update" ''
+          set -euo pipefail
+          export HOME=/root
+
+          rc=0
+          ${pkgs.python3}/bin/python3 ${./scripts/update-vendor-lock.py} \
+            --repo ${lib.escapeShellArg cfg.autoUpdate.repo} \
+            --lock-file ${lib.escapeShellArg autoUpdateLockFile} \
+            --package ${lib.escapeShellArg compat.package} \
+            --min-version ${lib.escapeShellArg compat.minVersion} \
+            || rc=$?
+          if [ "$rc" -eq 10 ]; then
+            exit 0
+          fi
+          if [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+
+          lock=${lib.escapeShellArg autoUpdateLockFile}
+          if command -v git >/dev/null 2>&1; then
+            parent=$(dirname "$lock")
+            if git -C "$parent" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+              top=$(git -C "$parent" rev-parse --show-toplevel)
+              rel=$(realpath --relative-to="$top" "$lock")
+              git -C "$top" add -f -- "$rel" || true
+            fi
+          fi
+
+          ${config.system.build.nixos-rebuild}/bin/nixos-rebuild switch \
+            --flake ${lib.escapeShellArg "${cfg.autoUpdate.flake}#${cfg.autoUpdate.hostname}"}
+        '';
 
         preferredAssign =
           "want="
@@ -378,6 +487,37 @@ in
           timerConfig = {
             OnBootSec = "30s";
             OnUnitActiveSec = "2min";
+          };
+        };
+
+        systemd.services.lmproxy-vendor-update = lib.mkIf cfg.autoUpdate.enable {
+          description = "LM / Apex client: update vendor APK lock and rebuild NixOS";
+          after = [ "network-online.target" ];
+          wants = [ "network-online.target" ];
+          environment = config.nix.envVars // {
+            HOME = "/root";
+          };
+          path = [
+            pkgs.coreutils
+            pkgs.gitMinimal
+            pkgs.curl
+            config.nix.package
+            config.programs.ssh.package
+          ];
+          serviceConfig = {
+            Type = "oneshot";
+            TimeoutStartSec = 1800;
+            ExecStart = vendorUpdateScript;
+          };
+        };
+
+        systemd.timers.lmproxy-vendor-update = lib.mkIf cfg.autoUpdate.enable {
+          description = "LM / Apex client vendor APK update timer";
+          wantedBy = [ "timers.target" ];
+          timerConfig = {
+            OnCalendar = cfg.autoUpdate.dates;
+            Persistent = true;
+            RandomizedDelaySec = "1h";
           };
         };
       }

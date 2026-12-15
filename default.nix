@@ -1,4 +1,5 @@
 {
   pkgs ? import <nixpkgs> { },
+  vendorApk,
 }:
-pkgs.callPackage ./package.nix { }
+pkgs.callPackage ./package.nix { inherit vendorApk; }

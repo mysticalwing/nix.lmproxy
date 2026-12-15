@@ -7,42 +7,50 @@
     { self, nixpkgs, ... }:
     let
       system = "x86_64-linux";
-      vendor = import ./vendor.nix { };
-      vendorApk = builtins.path {
-        path = vendor.apkPath;
-        name = "lmproxy-vendor.apk";
-      };
-      packageFor =
-        pkgs:
-        pkgs.callPackage ./package.nix {
-          src = vendorApk;
-        };
-      lmproxyFor = packageFor nixpkgs.legacyPackages.${system};
-    in
-    {
-      packages.${system} = {
-        lmproxy = lmproxyFor;
-        default = lmproxyFor;
-      };
-
-      overlays.default = final: _prev: {
-        lmproxy = packageFor final;
-      };
-
-      nixosModules.lmproxy =
+      compat = import ./compat.nix;
+      mkPackage =
         {
-          config,
-          lib,
           pkgs,
-          ...
+          vendorApk,
+          repoVersion ? builtins.readFile ./VERSION,
         }:
+        pkgs.callPackage ./package.nix {
+          inherit vendorApk repoVersion;
+        };
+      mkPackageFromSource =
         {
-          imports = [ ./module.nix ];
-          config = lib.mkIf (config.services.lmproxy.package == null) {
-            services.lmproxy.vendorPackage = lib.mkDefault vendorApk;
+          pkgs,
+          url,
+          hash,
+          repoVersion ? builtins.readFile ./VERSION,
+        }:
+        mkPackage {
+          inherit pkgs repoVersion;
+          vendorApk = pkgs.fetchurl {
+            inherit url;
+            sha256 = hash;
           };
         };
+    in
+    {
+      lib = {
+        inherit compat mkPackage mkPackageFromSource;
+      };
 
-      nixosModules.default = self.nixosModules.lmproxy;
+      nixosModules.lmproxy = ./module.nix;
+      nixosModules.default = ./module.nix;
+
+      packages.${system} = {
+        lmproxy-vendor-lock = nixpkgs.legacyPackages.${system}.writeShellApplication {
+          name = "lmproxy-vendor-lock";
+          runtimeInputs = [
+            (nixpkgs.legacyPackages.${system}.python3)
+          ];
+          text = ''
+            exec python3 ${./scripts/update-vendor-lock.py} --package ${compat.package} \
+              --min-version ${compat.minVersion} "$@"
+          '';
+        };
+      };
     };
 }

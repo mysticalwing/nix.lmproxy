@@ -2,17 +2,12 @@ name: Release lmproxy nix package
 
 on:
   workflow_dispatch:
-    inputs:
-      url:
-        description: Vendor archive (zip) download URL
-        required: true
-        default: https://dl.pbbapi.jw2399.com/apps/lm/lmapp-openwrt-speed.zip
 
 permissions:
   contents: write
 
 concurrency:
-  group: lmproxy-release
+  group: lmproxy-package-release
   cancel-in-progress: false
 
 jobs:
@@ -30,8 +25,16 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
 
-      - name: Run release script
+      - name: Resolve and download latest compatible vendor APK
         env:
-          VENDOR_URL: ${{ inputs.url }}
           GH_TOKEN: ${{ github.token }}
-        run: scripts/release.sh --url "$VENDOR_URL" --publish
+        run: |
+          nix run .#lmproxy-vendor-lock -- \
+            --repo "$GITHUB_REPOSITORY" \
+            --lock-file /tmp/lmproxy-vendor.nix \
+            --download-dir vendor
+
+      - name: Publish package release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release.sh --publish

@@ -1,0 +1,43 @@
+name: Update lmproxy vendor APK
+
+on:
+  schedule:
+    # Check the vendor archive daily and publish a new apk-v<version> release
+    # when the APK changes. No commit or packaging version bump is required.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      url:
+        description: Vendor archive (zip) download URL
+        required: false
+        default: https://dl.pbbapi.jw2399.com/apps/lm/lmapp-openwrt-speed.zip
+
+permissions:
+  contents: write
+
+concurrency:
+  group: lmproxy-vendor-update
+  cancel-in-progress: false
+
+jobs:
+  update-vendor:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v32
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Update vendor APK and publish apk-v release
+        env:
+          VENDOR_URL: ${{ inputs.url }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          url="${VENDOR_URL:-https://dl.pbbapi.jw2399.com/apps/lm/lmapp-openwrt-speed.zip}"
+          scripts/release.sh --url "$url" --publish-apk
