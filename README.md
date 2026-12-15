@@ -19,8 +19,28 @@
   - `etc/config/...`、`usr/lib/lua/luci/...`、`www/luci-static/...`：OpenWrt UCI/LuCI 界面；
     NixOS 下不使用 LuCI，由无头 CLI 替代。
 
-哈希与文件名记录在 `vendor/lmproxy-manifest.env`，原始 APK 放在 `vendor/` 下。
-`scripts/stage-vendor.sh --apk <file>` 会校验 SHA-256 并把它放到 flake 期望的位置。
+哈希、包名和版本记录在 `vendor/lmproxy-manifest.env`，原始 APK 放在 `vendor/` 下。
+`package.nix`、`flake.nix` 和 `default.nix` 都从 manifest 读取 APK 文件名和版本号，
+不在 Nix 表达式里硬编码。
+
+`scripts/stage-vendor.sh` 负责保持 manifest 与 APK 一致：
+
+```bash
+# 校验 vendor/ 中现有 APK 的 SHA-256 和解析出的包名/版本是否与 manifest 一致
+nix shell nixpkgs#apk-tools -c scripts/stage-vendor.sh
+
+# 校验某个已下载的 APK 是否与 manifest 一致，并放入 vendor/ 期望的位置
+nix shell nixpkgs#apk-tools -c scripts/stage-vendor.sh --apk /path/to/vendor.apk
+
+# 升级到新版 APK：自动解析元数据，更新 manifest 并移除旧的 vendor APK
+nix shell nixpkgs#apk-tools -c scripts/stage-vendor.sh --apk /path/to/new.apk --update
+```
+
+脚本通过 `apk adbdump` 读取 APK 的 `info.name` / `info.version`，并写回
+`VENDOR_PACKAGE` / `VENDOR_VERSION`；`--update` 还会更新 `VENDOR_APK_NAME`（取输入文件的
+basename，请保留厂商文件名）和 `VENDOR_APK_SHA256`。若 `apk` 不在 PATH 中，可用
+`APK_TOOL=/path/to/apk` 指定。升级后 `package.nix` 的实际包名、服务名和版本号都来自
+manifest。
 纯 flake 求值要求该文件在 flake 源内（本地 git 仓库需要被 git 追踪）。
 
 ## 运行时逆向结论
@@ -129,5 +149,6 @@ sudo lmproxy-ctl logout
 - 需要无磁盘 swap（普通不带回写的 zram 可用）；否则启动直接报内存安全策略错误。
 - 厂商只支持 IPv4 fw4/nftables 透明代理；IPv6 透明代理、fw3/iptables 路径不实现，
   旧环境可关闭 `transparentProxy` 使用显式 mixed 端口。
-- 二进制为预构建 x86_64 静态 Go 程序，包不重新编译它；升级时替换 `vendor/` 中的 APK
-  并更新 `vendor/lmproxy-manifest.env`。
+- 二进制为预构建 x86_64 静态 Go 程序，包不重新编译它；升级时运行
+  `scripts/stage-vendor.sh --apk <新 APK> --update`，脚本会自动解析元数据并更新
+  `vendor/lmproxy-manifest.env` 中的文件名、SHA-256、包名和版本号。

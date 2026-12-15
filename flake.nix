@@ -7,8 +7,9 @@
     { self, nixpkgs, ... }:
     let
       system = "x86_64-linux";
+      vendor = import ./vendor.nix { };
       vendorApk = builtins.path {
-        path = ./vendor/lmygfbapp-openwrt-speed-25.12-7.5.1-1796493872.apk;
+        path = vendor.apkPath;
         name = "lmproxy-vendor.apk";
       };
       packageFor =
@@ -29,7 +30,12 @@
       };
 
       nixosModules.lmproxy =
-        { config, lib, pkgs, ... }:
+        {
+          config,
+          lib,
+          pkgs,
+          ...
+        }:
         {
           imports = [ ./module.nix ];
           config = lib.mkIf (config.services.lmproxy.package == null) {

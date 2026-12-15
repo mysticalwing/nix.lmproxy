@@ -12,27 +12,32 @@
   jq,
   coreutils,
   writeShellScriptBin,
-  src ? ./vendor/lmygfbapp-openwrt-speed-25.12-7.5.1-1796493872.apk,
+  manifest ? ./vendor/lmproxy-manifest.env,
+  src ? null,
 }:
 
 let
-  svc = "apex_ua_net_lmcl_82bf42b23026";
-  pkg = "apex-ua-net-lmcl-82bf42b23026";
+  vendor = import ./vendor.nix { inherit manifest; };
+  pkg = vendor.package;
+  svc = lib.replaceStrings [ "-" ] [ "_" ] pkg;
+  srcPath = if src == null then vendor.apkPath else src;
 
   ctl = writeShellScriptBin "lmproxy-ctl" ''
-    export PATH=${lib.makeBinPath [
-      curl
-      jq
-      coreutils
-    ]}
+    export PATH=${
+      lib.makeBinPath [
+        curl
+        jq
+        coreutils
+      ]
+    }
     ${builtins.readFile ./lmproxy-ctl.sh}
   '';
 in
 stdenv.mkDerivation {
   pname = "lmproxy";
-  version = "7.5.1-r1796494606";
+  version = vendor.version;
 
-  inherit src;
+  src = srcPath;
 
   nativeBuildInputs = [ apk-tools ];
 
