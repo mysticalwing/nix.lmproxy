@@ -1,0 +1,175 @@
+name: Release lmproxy nix package
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: Vendor archive (zip) download URL
+        required: true
+        default: https://dl.pbbapi.jw2399.com/apps/lm/lmapp-openwrt-speed.zip
+
+permissions:
+  contents: write
+
+concurrency:
+  group: lmproxy-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download vendor archive
+        env:
+          VENDOR_URL: ${{ inputs.url }}
+        run: |
+          set -euo pipefail
+          curl -fSL --retry 3 --retry-delay 5 -o "$RUNNER_TEMP/vendor.zip" "$VENDOR_URL"
+          ls -lh "$RUNNER_TEMP/vendor.zip"
+
+      - name: Select and extract OpenWrt 25 x86 package
+        id: apk
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/apk"
+          python3 - "$RUNNER_TEMP/vendor.zip" "$RUNNER_TEMP/apk" "$GITHUB_OUTPUT" <<'PY'
+          import re
+          import sys
+          import zipfile
+
+          zip_path, out_dir, github_output = sys.argv[1:4]
+
+          with zipfile.ZipFile(zip_path) as z:
+              names = [n for n in z.namelist() if not n.endswith("/")]
+              print("Archive entries:")
+              for n in names:
+                  print("  " + n)
+
+              # OpenWrt 25.x APK without an ARM suffix is the x86_64 build.
+              candidates = [
+                  n
+                  for n in names
+                  if re.search(r"(^|/)lmygfbapp-openwrt-speed-25\.\d+-[^/]+\.apk$", n)
+                  and not re.search(r"-(?:arm64|armv7|armhf|arm|aarch64)\.apk$", n)
+              ]
+              if len(candidates) != 1:
+                  sys.exit(
+                      "expected exactly one OpenWrt 25.x x86 APK, found: "
+                      + repr(candidates)
+                  )
+
+              entry = candidates[0]
+              basename = entry.rsplit("/", 1)[-1]
+              target = f"{out_dir}/{basename}"
+              with z.open(entry) as src, open(target, "wb") as dst:
+                  while chunk := src.read(1024 * 1024):
+                      dst.write(chunk)
+
+          print(f"Selected: {entry}")
+          print(f"Extracted: {target}")
+          with open(github_output, "a", encoding="utf-8") as f:
+              f.write(f"path={target}\n")
+              f.write(f"name={basename}\n")
+          PY
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v32
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Update vendor APK and nix manifest
+        env:
+          APK_PATH: ${{ steps.apk.outputs.path }}
+        run: |
+          set -euo pipefail
+          nix shell github:NixOS/nixpkgs/nixos-unstable#apk-tools \
+            -c scripts/stage-vendor.sh --apk "$APK_PATH" --update
+
+      - name: Read package version
+        id: pkg
+        run: |
+          set -euo pipefail
+          set -a
+          . vendor/lmproxy-manifest.env
+          set +a
+          {
+            echo "version=$VENDOR_VERSION"
+            echo "tag=v$VENDOR_VERSION"
+            echo "apk_name=$VENDOR_APK_NAME"
+            echo "apk_path=$GITHUB_WORKSPACE/vendor/$VENDOR_APK_NAME"
+          } >> "$GITHUB_OUTPUT"
+          echo "lmproxy version: $VENDOR_VERSION"
+
+      - name: Build nix package
+        run: |
+          set -euo pipefail
+          # Flake evaluation only sees git-tracked/staged files, so stage the
+          # newly downloaded APK and manifest before building.
+          git add -A vendor
+          nix build .#lmproxy --print-build-logs
+
+      - name: Commit updated vendor package
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --cached --quiet; then
+            echo "No vendor changes to commit"
+          else
+            git commit -m "chore: update vendor APK to ${{ steps.pkg.outputs.version }}"
+            git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
+          fi
+
+      - name: Prepare nixpkg archive and tag
+        id: archive
+        run: |
+          set -euo pipefail
+          tag="${{ steps.pkg.outputs.tag }}"
+          version="${{ steps.pkg.outputs.version }}"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            existing=$(git rev-parse "refs/tags/$tag^{commit}")
+            current=$(git rev-parse HEAD)
+            if [ "$existing" != "$current" ]; then
+              echo "error: tag $tag already exists on a different commit" >&2
+              exit 1
+            fi
+          else
+            git tag -a "$tag" -m "lmproxy $version"
+            git push origin "refs/tags/$tag"
+          fi
+          archive="$RUNNER_TEMP/nix-lmproxy-$version.tar.gz"
+          git archive --format=tar.gz --prefix="nix-lmproxy-$version/" -o "$archive" HEAD
+          cp vendor/lmproxy-manifest.env "$RUNNER_TEMP/lmproxy-manifest.env"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+
+      - name: Check existing release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.pkg.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists, skipping publication."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub release
+        if: steps.check.outputs.exists != 'true'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.pkg.outputs.tag }}
+          name: lmproxy ${{ steps.pkg.outputs.version }}
+          generate_release_notes: true
+          files: |
+            ${{ steps.pkg.outputs.apk_path }}
+            ${{ runner.temp }}/lmproxy-manifest.env
+            ${{ steps.archive.outputs.archive }}
