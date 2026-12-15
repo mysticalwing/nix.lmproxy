@@ -42,21 +42,16 @@ nix shell nixpkgs#apk-tools -c scripts/stage-vendor.sh --apk /path/to/new.apk --
 ### 两个互不绑定的版本
 
 - **仓库/打包版本**：根目录 `VERSION` 文件（例如 `0.1.0`），即 `package.nix` 的
-  `version`，发布 tag 为 `v<REPO_VERSION>`，内容是源码 tarball 和 manifest。
+  `version`。改动 `module.nix`、脚本等打包代码时递增 `VERSION` 并提交即可。
 - **厂商 APK 版本**：发布为独立的 `apk-v<VENDOR_VERSION>` Release（不可变），资产为
-  厂商 APK 和该 APK 的 `lmproxy-manifest.env`。
+  厂商 APK 和该 APK 的 `lmproxy-manifest.env`，没有配套的打包 Release。
 
-改动 `module.nix`、脚本等打包代码时递增 `VERSION` 并触发
-`Release lmproxy nix package` 工作流；仅厂商 APK 更新时不需要改动 `VERSION`，也不需要
-向主仓库提交任何内容。GitHub Actions 的 `Update lmproxy vendor APK` 工作流每天检查厂商
-压缩包：若 APK 版本/哈希变化，只发布新的 `apk-v<VENDOR_VERSION>` Release。
+GitHub Actions 的 `Update lmproxy vendor APK` 工作流每天检查厂商压缩包：若 APK
+版本/哈希变化，只发布新的 `apk-v<VENDOR_VERSION>` Release，不向主仓库提交任何内容。
 
 每个部署主机用自己的 lock 文件（默认 `lmproxy-vendor.nix`）记录选中的 APK URL、SHA-256
 和版本；APK 更新只改主机上的 lock 文件，然后重建系统。仓库通过 `compat.nix` 决定某个
 APK 版本是否可被该版本的打包代码使用。
-
-`Release lmproxy nix package` 生成的源码 tarball `nix-lmproxy-<REPO_VERSION>.tar.gz`
-包含仓库文件和打包时选中的 `vendor/{lmproxy-manifest.env,<APK>}`，适合离线分发。
 
 ### 本地运行发布流程
 
@@ -76,10 +71,6 @@ scripts/release.sh --no-build
 
 # 只发布厂商 APK release（apk-v<VENDOR_VERSION>），不提交或修改 git 仓库
 scripts/release.sh --url "$VENDOR_URL" --publish-apk
-
-# 发布打包版本 release（v<REPO_VERSION>），需要先递增 VERSION 并提交；
-# 同时确保对应的 apk-v Release 存在
-scripts/release.sh --publish
 ```
 
 `release.sh` 会在需要时通过 `nix shell github:NixOS/nixpkgs/nixos-unstable#apk-tools` 自动调用
@@ -195,9 +186,7 @@ nix run .#lmproxy-vendor-lock -- --lock-file /etc/nixos/lmproxy-vendor.nix
 ```
 
 也可以不用锁文件，直接传 `services.lmproxy.vendorPackage = ./path/to/vendor.apk;` 或
-`services.lmproxy.package = <预构建包>;`；也可以下载打包 Release 中的
-`nix-lmproxy-<REPO_VERSION>.tar.gz`（已包含 `vendor/` 下的 manifest 与 APK），解压后用
-`path:/path/to/nix-lmproxy` 作为本地 flake 输入，适合离线或内网环境。
+`services.lmproxy.package = <预构建包>;`，适合离线或内网环境。
 
 ### 厂商 APK 更新后自动升级路由系统
 

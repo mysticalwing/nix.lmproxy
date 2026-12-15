@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 # Release pipeline for the lmproxy nix package: fetch the vendor OpenWrt 25
 # x86_64 APK, validate it against compat.nix, build the Nix package, and
-# publish releases with the gh CLI (GH_TOKEN or gh auth required).
+# publish the immutable vendor APK release with the gh CLI (GH_TOKEN or gh
+# auth required).
 #
-# Two independent versions are used:
-#   - VERSION (repo version) -> package release tag v<VERSION>
-#   - VENDOR_VERSION (APK)   -> APK release tag apk-v<VENDOR_VERSION>
-# The repository never pins an APK version; publishing an APK release does not
-# commit to or modify the git repository.
-# Without --publish/--publish-apk the script stops after the local build.
+# Vendor APK releases use tag apk-v<VENDOR_VERSION>. The repository is never
+# committed to or modified by publishing; deployments select an APK version
+# independently via their own lock file.
+# Without --publish-apk the script stops after the local build.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -29,9 +28,6 @@ Options:
   --no-build          Skip building the Nix package
   --publish-apk       Publish the vendor APK release under tag
                       apk-v<VENDOR_VERSION> (uploads APK and manifest)
-  --publish           Publish the package release under tag v<REPO_VERSION>
-                      (uploads tarball and manifest; also ensures the APK
-                      release exists)
   --repo OWNER/REPO   GitHub repository for gh (default: $GITHUB_REPOSITORY)
   --work-dir DIR      Directory for downloads/artifacts (default: .vendor/)
   -h, --help          Show this help
@@ -44,7 +40,6 @@ Examples:
   scripts/release.sh --url "$VENDOR_URL"
   scripts/release.sh --zip ~/Downloads/lmapp-openwrt-speed.zip
   scripts/release.sh --url "$VENDOR_URL" --publish-apk
-  scripts/release.sh --apk vendor/lmygfbapp-openwrt-speed-25.12-*.apk --publish
   scripts/release.sh --no-build
 USAGE
 }
@@ -53,7 +48,6 @@ VENDOR_URL=""
 ZIP_PATH=""
 APK_PATH=""
 BUILD=1
-PUBLISH=0
 PUBLISH_APK=0
 REPO="${GITHUB_REPOSITORY:-}"
 WORK_DIR="$REPO_ROOT/.vendor"
@@ -76,7 +70,6 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     --no-build) BUILD=0; shift ;;
-    --publish) PUBLISH=1; shift ;;
     --publish-apk) PUBLISH_APK=1; shift ;;
     --repo)
       [ $# -ge 2 ] || die "--repo requires a value"
@@ -162,12 +155,6 @@ APK_TAG="apk-v$VERSION"
 STAGED_APK="$REPO_ROOT/vendor/$APK_NAME"
 [ -f "$STAGED_APK" ] || die "vendor apk not found: $STAGED_APK"
 
-VERSION_FILE="$REPO_ROOT/VERSION"
-[ -f "$VERSION_FILE" ] || die "missing repo version file: $VERSION_FILE"
-REPO_VERSION=$(tr -d '[:space:]' < "$VERSION_FILE")
-[ -n "$REPO_VERSION" ] || die "repo version is empty in $VERSION_FILE"
-PKG_TAG="v$REPO_VERSION"
-
 repo_args=()
 if [ -n "$REPO" ]; then
   repo_args=(--repo "$REPO")
@@ -194,7 +181,7 @@ check_existing_apk_release() {
 
 # Scheduled vendor updates rerun on every tick. If the immutable APK release
 # already exists with the same manifest, stop before the build step.
-if [ "$PUBLISH_APK" -eq 1 ] && [ "$PUBLISH" -eq 0 ] && command -v gh >/dev/null 2>&1 \
+if [ "$PUBLISH_APK" -eq 1 ] && command -v gh >/dev/null 2>&1 \
   && check_existing_apk_release; then
   info "APK release $APK_TAG already exists with matching manifest; nothing to publish"
   exit 0
@@ -202,7 +189,7 @@ fi
 
 if [ "$BUILD" -eq 1 ]; then
   command -v nix >/dev/null 2>&1 || die "nix not found in PATH"
-  info "building lmproxy $REPO_VERSION (vendor APK $VERSION)"
+  info "building lmproxy (vendor APK $VERSION)"
   (
     cd "$REPO_ROOT"
     REPO_ROOT="$REPO_ROOT" STAGED_APK="$STAGED_APK" \
@@ -219,13 +206,11 @@ if [ "$BUILD" -eq 1 ]; then
   )
 fi
 
-info "repo version: $REPO_VERSION"
 info "vendor version: $VERSION"
 info "apk release tag: $APK_TAG"
-info "package release tag: $PKG_TAG"
 info "apk: $STAGED_APK"
 
-if [ "$PUBLISH" -eq 1 ] || [ "$PUBLISH_APK" -eq 1 ]; then
+if [ "$PUBLISH_APK" -eq 1 ]; then
   command -v git >/dev/null 2>&1 || die "git not found in PATH"
   command -v gh >/dev/null 2>&1 || die "gh CLI not found in PATH"
   cd "$REPO_ROOT"
@@ -233,11 +218,9 @@ if [ "$PUBLISH" -eq 1 ] || [ "$PUBLISH_APK" -eq 1 ]; then
   manifest_asset="$WORK_DIR/lmproxy-manifest.env"
   cp "$MANIFEST" "$manifest_asset"
 
-  publish_apk_release() {
-    if check_existing_apk_release; then
-      info "APK release $APK_TAG already exists, skipping publication"
-      return 0
-    fi
+  if check_existing_apk_release; then
+    info "APK release $APK_TAG already exists, skipping publication"
+  else
     if ! git rev-parse -q --verify "refs/tags/$APK_TAG" >/dev/null; then
       git tag -a "$APK_TAG" -m "lmproxy vendor APK $VERSION"
     fi
@@ -248,47 +231,7 @@ if [ "$PUBLISH" -eq 1 ] || [ "$PUBLISH_APK" -eq 1 ]; then
       --title "lmproxy vendor APK $VERSION" \
       --generate-notes \
       "$STAGED_APK" "$manifest_asset"
-  }
-
-  if [ "$PUBLISH_APK" -eq 1 ] || [ "$PUBLISH" -eq 1 ]; then
-    publish_apk_release
-  fi
-
-  if [ "$PUBLISH" -eq 1 ]; then
-    if git rev-parse -q --verify "refs/tags/$PKG_TAG" >/dev/null; then
-      existing=$(git rev-parse "refs/tags/$PKG_TAG^{commit}")
-      current=$(git rev-parse HEAD)
-      if [ "$existing" != "$current" ]; then
-        die "tag $PKG_TAG already exists on a different commit; bump VERSION and commit"
-      fi
-    else
-      git tag -a "$PKG_TAG" -m "lmproxy $REPO_VERSION (vendor $VERSION)"
-    fi
-    info "pushing tag $PKG_TAG"
-    git push origin "refs/tags/$PKG_TAG"
-
-    archive="$WORK_DIR/nix-lmproxy-$REPO_VERSION.tar.gz"
-    # vendor/ is gitignored, so add the manifest and APK to the git archive
-    # explicitly; the tarball is a self-contained snapshot for offline builds.
-    tar_stage="$WORK_DIR/tarball"
-    rm -rf "$tar_stage"
-    mkdir -p "$tar_stage/nix-lmproxy-$REPO_VERSION/vendor"
-    git archive --format=tar HEAD | tar -x -C "$tar_stage/nix-lmproxy-$REPO_VERSION"
-    cp "$MANIFEST" "$tar_stage/nix-lmproxy-$REPO_VERSION/vendor/lmproxy-manifest.env"
-    cp "$STAGED_APK" "$tar_stage/nix-lmproxy-$REPO_VERSION/vendor/$APK_NAME"
-    tar -czf "$archive" -C "$tar_stage" "nix-lmproxy-$REPO_VERSION"
-    rm -rf "$tar_stage"
-
-    if gh release view "$PKG_TAG" "${repo_args[@]}" >/dev/null 2>&1; then
-      info "release $PKG_TAG already exists, skipping publication"
-    else
-      info "publishing package release $PKG_TAG"
-      gh release create "$PKG_TAG" "${repo_args[@]}" \
-        --title "lmproxy $REPO_VERSION (vendor $VERSION)" \
-        --generate-notes \
-        "$manifest_asset" "$archive"
-    fi
   fi
 else
-  info "local run complete; rerun with --publish-apk and/or --publish to publish releases"
+  info "local run complete; rerun with --publish-apk to publish the APK release"
 fi
