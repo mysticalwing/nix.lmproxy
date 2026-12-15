@@ -147,6 +147,7 @@ if [ "$APK_SET" -eq 1 ] && [ "$UPDATE" -eq 1 ]; then
   load_manifest
   old_apk_name="$VENDOR_APK_NAME"
   VENDOR_APK_NAME=$(basename "$APK")
+  mkdir -p "$REPO_ROOT/vendor"
   target="$REPO_ROOT/vendor/$VENDOR_APK_NAME"
   if [ "$(readlink -f "$APK")" != "$(readlink -f "$target")" ]; then
     install -m 0644 "$APK" "$target"

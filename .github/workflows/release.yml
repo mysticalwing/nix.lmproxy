@@ -109,22 +109,11 @@ jobs:
       - name: Build nix package
         run: |
           set -euo pipefail
-          # Flake evaluation only sees git-tracked/staged files, so stage the
-          # newly downloaded APK and manifest before building.
-          git add -A vendor
+          # vendor/ is gitignored and not committed to the repository. Flake
+          # evaluation only sees staged/tracked files, so force-stage it for
+          # the build without committing it.
+          git add -f -A vendor
           nix build .#lmproxy --print-build-logs
-
-      - name: Commit updated vendor package
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if git diff --cached --quiet; then
-            echo "No vendor changes to commit"
-          else
-            git commit -m "chore: update vendor APK to ${{ steps.pkg.outputs.version }}"
-            git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
-          fi
 
       - name: Prepare nixpkg archive and tag
         id: archive

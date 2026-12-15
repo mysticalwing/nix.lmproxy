@@ -41,7 +41,10 @@ nix shell nixpkgs#apk-tools -c scripts/stage-vendor.sh --apk /path/to/new.apk --
 basename，请保留厂商文件名）和 `VENDOR_APK_SHA256`。若 `apk` 不在 PATH 中，可用
 `APK_TOOL=/path/to/apk` 指定。升级后 `package.nix` 的实际包名、服务名和版本号都来自
 manifest。
-纯 flake 求值要求该文件在 flake 源内（本地 git 仓库需要被 git 追踪）。
+`vendor/` 不纳入 git 仓库（已在 `.gitignore` 中忽略）；本地构建前先执行
+`git add -f vendor/` 使 flake 源包含 manifest 与 APK。也可以在 GitHub Actions
+手动触发 `Release lmproxy nix package` 工作流，自动下载并选择 OpenWrt 25 x86
+安装包、更新 nixpkg，并通过 Release 发布。
 
 ## 运行时逆向结论
 
