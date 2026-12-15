@@ -46,6 +46,37 @@ manifest。
 手动触发 `Release lmproxy nix package` 工作流，自动下载并选择 OpenWrt 25 x86
 安装包、更新 nixpkg，并通过 Release 发布。
 
+### 本地运行发布流程
+
+工作流中的步骤已拆成脚本，本地可执行同样的流程：
+
+```bash
+# 下载厂商压缩包、选择并解压 OpenWrt 25 x86 APK、更新 manifest 并构建（不推送/发布）
+scripts/release.sh --url https://dl.pbbapi.jw2399.com/apps/lm/lmapp-openwrt-speed.zip
+
+# 使用已下载的 zip 或已解压的 APK
+scripts/release.sh --zip /path/to/vendor.zip
+scripts/release.sh --apk /path/to/vendor.apk
+
+# 只校验现有 vendor/ 并构建；--no-build 跳过 nix build
+scripts/release.sh
+scripts/release.sh --no-build
+
+# 创建并推送版本 tag，上传 APK/manifest/源码包创建 GitHub Release
+scripts/release.sh --zip /path/to/vendor.zip --publish
+```
+
+`release.sh` 会在需要时通过 `nix shell github:NixOS/nixpkgs/nixos-unstable#apk-tools` 自动调用
+`scripts/stage-vendor.sh`，并在构建前自动 `git add -f -A vendor`。下载的压缩包、APK 和发布
+产物默认放在仓库的 `.vendor/`（已加入 `.gitignore`），可用 `--work-dir` 覆盖。`--publish` 需要
+`gh` 已登录或设置 `GH_TOKEN`，并可通过 `--repo OWNER/REPO` 指定仓库。只提取 APK 可单独运行
+（默认也输出到 `.vendor/`）：
+
+```bash
+scripts/fetch-vendor-apk.py --url URL
+scripts/fetch-vendor-apk.py --zip /path/to/vendor.zip
+```
+
 ## 运行时逆向结论
 
 二进制硬编码且 NixOS 必须满足：
